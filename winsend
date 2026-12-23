@@ -1,0 +1,535 @@
+#!/usr/bin/env python3
+"""winsend - temporarily share a folder with a Windows PC over a direct LAN cable.
+
+Creates a temporary Samba share, configures the Linux Ethernet IP, opens UFW for
+the Windows IP, prints the UNC path + credentials, and restores everything when
+you press Ctrl+C.
+"""
+
+import argparse
+import ipaddress
+import os
+import pwd
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+SMB_CONF = Path("/etc/samba/smb.conf")
+PASSDB_PATHS = [
+    Path("/var/lib/samba/private/passdb.tdb"),
+    Path("/var/lib/samba/passdb.tdb"),
+]
+NM_PROPS = [
+    "ipv4.method",
+    "ipv4.addresses",
+    "ipv4.gateway",
+    "ipv4.dns",
+    "ipv6.method",
+    "802-3-ethernet.auto-negotiate",
+    "802-3-ethernet.speed",
+    "802-3-ethernet.duplex",
+]
+PW_CHARS = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+def eprint(*a, **kw):
+    print(*a, file=sys.stderr, **kw)
+
+
+def run(cmd, *, input_text=None, check=True, timeout=None):
+    try:
+        res = subprocess.run(
+            cmd,
+            input=input_text,
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+    except FileNotFoundError:
+        raise RuntimeError(f"Required command not found: {cmd[0]}")
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"Timed out running: {' '.join(cmd)}")
+    if check and res.returncode != 0:
+        detail = (res.stderr or res.stdout or "").strip()
+        msg = f"Command failed ({res.returncode}): {' '.join(cmd)}"
+        if detail:
+            msg += f"\n{detail}"
+        raise RuntimeError(msg)
+    return res
+
+
+def detect_iface(preferred):
+    netdir = Path("/sys/class/net")
+    if preferred:
+        if not (netdir / preferred).exists():
+            raise RuntimeError(f"Network interface not found: {preferred}")
+        return preferred
+    candidates = []
+    for p in sorted(netdir.iterdir()):
+        if p.name == "lo":
+            continue
+        if (p / "wireless").exists() or (p / "phy80211").exists():
+            continue
+        try:
+            if (p / "type").read_text().strip() != "1":
+                continue
+        except OSError:
+            continue
+        try:
+            carrier = (p / "carrier").read_text().strip() == "1"
+        except OSError:
+            carrier = False
+        candidates.append((carrier, p.name))
+    for carrier, name in candidates:
+        if carrier:
+            return name
+    if candidates:
+        return candidates[0][1]
+    raise RuntimeError("Could not detect an Ethernet interface; use --iface")
+
+
+def link_speed(iface):
+    try:
+        return int((Path("/sys/class/net") / iface / "speed").read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def active_nm_connection(iface):
+    res = run(["nmcli", "-g", "GENERAL.CONNECTION", "device", "show", iface], check=False)
+    if res.returncode != 0:
+        raise RuntimeError((res.stderr or res.stdout or "nmcli failed").strip())
+    val = res.stdout.strip().splitlines()[0] if res.stdout.strip() else ""
+    return None if val in ("", "--") else val
+
+
+def get_nm_props(conn):
+    props = {}
+    for prop in NM_PROPS:
+        res = run(["nmcli", "-g", prop, "connection", "show", conn])
+        props[prop] = res.stdout.strip()
+    return props
+
+
+def restore_nm(conn, saved, created):
+    if created:
+        run(["nmcli", "connection", "delete", conn], check=False)
+        return
+    cmd = ["nmcli", "connection", "modify", conn]
+    for prop in NM_PROPS:
+        val = saved.get(prop, "")
+        if val == "--":
+            val = ""
+        cmd.extend([prop, val])
+    run(cmd, check=False)
+    try:
+        run(["nmcli", "connection", "up", conn], check=False, timeout=20)
+    except RuntimeError:
+        pass
+
+
+def apply_nm(conn, linux_ip):
+    run(
+        [
+            "nmcli", "connection", "modify", conn,
+            "ipv4.method", "manual",
+            "ipv4.addresses", linux_ip,
+            "ipv4.gateway", "",
+            "ipv4.dns", "",
+            "802-3-ethernet.auto-negotiate", "yes",
+            "802-3-ethernet.speed", "0",
+            "802-3-ethernet.duplex", "",
+        ]
+    )
+    run(["nmcli", "connection", "up", conn], timeout=30)
+
+
+def passdb_has_user(user):
+    res = run(["pdbedit", "-L"], check=False)
+    if res.returncode != 0:
+        return False
+    return any(line.split(":", 1)[0] == user for line in res.stdout.splitlines())
+
+
+def set_samba_password(user, password):
+    res = run(
+        ["smbpasswd", "-a", "-s", user],
+        input_text=f"{password}\n{password}\n",
+        check=False,
+    )
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or "").strip()
+        raise RuntimeError(f"smbpasswd failed: {detail}")
+    if not passdb_has_user(user):
+        raise RuntimeError("smbpasswd succeeded but user is missing from passdb")
+
+
+def write_smb_conf(folder, share, user, writable):
+    read_only = "no" if writable else "yes"
+    conf = f"""[global]
+   workgroup = WORKGROUP
+   server role = standalone server
+   security = user
+   map to guest = never
+   server signing = mandatory
+   server min protocol = SMB2_10
+
+[{share}]
+   path = {folder}
+   valid users = {user}
+   browseable = yes
+   read only = {read_only}
+"""
+    SMB_CONF.parent.mkdir(parents=True, exist_ok=True)
+    SMB_CONF.write_text(conf)
+
+
+def monitor(iface):
+    stats = Path(f"/sys/class/net/{iface}/statistics/tx_bytes")
+    try:
+        tx0 = int(stats.read_text())
+    except (OSError, ValueError):
+        while True:
+            time.sleep(1)
+    last_tx = tx0
+    last_t = time.monotonic()
+    while True:
+        time.sleep(1)
+        try:
+            tx = int(stats.read_text())
+        except (OSError, ValueError):
+            continue
+        now = time.monotonic()
+        dt = now - last_t
+        rate = (tx - last_tx) / dt / 1_000_000 if dt > 0 else 0.0
+        total = tx - tx0
+        if sys.stdout.isatty():
+            print(
+                f"\rSent: {total / 1e9:6.2f} GB   Speed: {rate:6.1f} MB/s   (Ctrl+C to stop)",
+                end="",
+                flush=True,
+            )
+        last_tx, last_t = tx, now
+
+
+def run_root(args, folder, user):
+    if not shutil.which("smbd"):
+        if not shutil.which("pacman"):
+            raise RuntimeError("Samba is not installed and pacman was not found")
+        run(["pacman", "-S", "--needed", "--noconfirm", "samba"])
+    for cmd in ("nmcli", "systemctl", "ufw", "smbd", "smbpasswd", "pdbedit", "testparm"):
+        if not shutil.which(cmd):
+            raise RuntimeError(f"Required command not found: {cmd}")
+
+    iface = detect_iface(args.iface)
+    workdir = Path(tempfile.mkdtemp(prefix="winsend-"))
+    state = {
+        "smb_was_active": False,
+        "smb_conf_existed": False,
+        "smb_conf_backup": None,
+        "smb_conf_written": False,
+        "passdb_backup": None,
+        "passdb_changed": False,
+        "ufw_rule_added": False,
+        "nm_conn": None,
+        "nm_created": False,
+        "nm_saved": None,
+        "nm_changed": False,
+    }
+
+    def cleanup():
+        try:
+            run(["systemctl", "stop", "smb"], check=False)
+        except RuntimeError as exc:
+            eprint(f"Warning: could not stop smb: {exc}")
+
+        if state["passdb_changed"] and state["passdb_backup"] is not None:
+            for path, backup in state["passdb_backup"].items():
+                try:
+                    if backup is None:
+                        if path.exists():
+                            path.unlink()
+                    else:
+                        shutil.copy2(backup, path)
+                except OSError as exc:
+                    eprint(f"Warning: could not restore {path}: {exc}")
+
+        if state["smb_conf_written"]:
+            try:
+                if state["smb_conf_existed"] and state["smb_conf_backup"]:
+                    shutil.copy2(state["smb_conf_backup"], SMB_CONF)
+                elif SMB_CONF.exists():
+                    SMB_CONF.unlink()
+            except OSError as exc:
+                eprint(f"Warning: could not restore {SMB_CONF}: {exc}")
+
+        if state["ufw_rule_added"]:
+            try:
+                run(
+                    [
+                        "ufw", "delete", "allow", "from", args.windows_ip,
+                        "to", "any", "port", "445", "proto", "tcp",
+                    ],
+                    check=False,
+                )
+            except RuntimeError as exc:
+                eprint(f"Warning: could not remove UFW rule: {exc}")
+
+        if state["nm_changed"] and state["nm_conn"]:
+            try:
+                restore_nm(state["nm_conn"], state["nm_saved"] or {}, state["nm_created"])
+            except RuntimeError as exc:
+                eprint(f"Warning: could not restore NetworkManager: {exc}")
+
+        if state["smb_was_active"]:
+            try:
+                run(["systemctl", "start", "smb"], check=False)
+            except RuntimeError as exc:
+                eprint(f"Warning: could not restart smb: {exc}")
+
+        shutil.rmtree(workdir, ignore_errors=True)
+
+    try:
+        # Detect current Samba service state, then stop it while we reconfigure it.
+        res = run(["systemctl", "is-active", "smb"], check=False)
+        state["smb_was_active"] = res.stdout.strip() == "active"
+        run(["systemctl", "stop", "smb"], check=False)
+
+        # Back up and write Samba config.
+        if SMB_CONF.exists():
+            backup = workdir / "smb.conf.orig"
+            shutil.copy2(SMB_CONF, backup)
+            state["smb_conf_existed"] = True
+            state["smb_conf_backup"] = backup
+        write_smb_conf(folder, args.share, user, args.writable)
+        state["smb_conf_written"] = True
+        run(["testparm", "-s"])
+
+        # Set or reuse Samba password.
+        if args.password:
+            password = args.password
+            change_password = True
+        elif args.reset_password:
+            password = "".join(secrets.choice(PW_CHARS) for _ in range(14))
+            change_password = True
+        elif passdb_has_user(user):
+            password = None
+            change_password = False
+        else:
+            password = "".join(secrets.choice(PW_CHARS) for _ in range(14))
+            change_password = True
+
+        if change_password:
+            backups = {}
+            for path in PASSDB_PATHS:
+                if path.exists():
+                    backup = workdir / f"passdb-{path.name}-{len(backups)}"
+                    shutil.copy2(path, backup)
+                    backups[path] = backup
+                else:
+                    backups[path] = None
+            state["passdb_backup"] = backups
+            state["passdb_changed"] = True
+            set_samba_password(user, password)
+
+        # Save current NetworkManager settings, then apply direct-LAN address.
+        conn = active_nm_connection(iface)
+        if conn:
+            state["nm_conn"] = conn
+            state["nm_saved"] = get_nm_props(conn)
+            state["nm_changed"] = True
+            apply_nm(conn, args.linux_ip)
+        else:
+            conn = "winsend-temp"
+            run(["nmcli", "connection", "delete", conn], check=False)
+            state["nm_conn"] = conn
+            state["nm_created"] = True
+            state["nm_changed"] = True
+            run(
+                [
+                    "nmcli", "connection", "add", "type", "ethernet",
+                    "ifname", iface, "con-name", conn,
+                    "ipv4.method", "manual", "ipv4.addresses", args.linux_ip,
+                    "802-3-ethernet.auto-negotiate", "yes",
+                    "autoconnect", "no",
+                ]
+            )
+            run(["nmcli", "connection", "up", conn], timeout=30)
+
+        # Allow only the Windows IP to reach SMB port 445.
+        rule_text = f"allow from {args.windows_ip} to any port 445 proto tcp"
+        added = run(["ufw", "show", "added"], check=False)
+        if rule_text not in (added.stdout or ""):
+            run(
+                [
+                    "ufw", "allow", "from", args.windows_ip,
+                    "to", "any", "port", "445", "proto", "tcp",
+                ]
+            )
+            state["ufw_rule_added"] = True
+
+        # Start Samba.
+        run(["systemctl", "start", "smb"])
+        res = run(["systemctl", "is-active", "smb"], check=False)
+        if res.stdout.strip() != "active":
+            raise RuntimeError("smb service did not start")
+
+        host = args.linux_ip.split("/", 1)[0]
+        url = f"\\\\{host}\\{args.share}"
+        speed = link_speed(iface)
+
+        print("=" * 66)
+        print("  winsend - temporary Samba share ready")
+        print("=" * 66)
+        print(f"  Windows URL : {url}")
+        print(f"  Username    : {user}")
+        if password:
+            print(f"  Password    : {password}")
+            if state["smb_was_active"] or passdb_has_user(user):
+                print("  (Windows saved credentials may need updating in Credential Manager)")
+        else:
+            print(f"  Password    : (your existing Samba password for {user})")
+        print(f"  Source      : {folder}")
+        print(f"  Interface   : {iface}")
+        if speed:
+            print(f"  Link speed  : {speed} Mbps")
+        if speed and speed < 1000:
+            print()
+            print(f"  WARNING: link is only {speed} Mbps. On Windows set the Realtek")
+            print("           Ethernet Speed & Duplex to Auto Negotiation for 1 Gbps.")
+        print()
+        print(f"  On Windows set Ethernet IPv4: {args.windows_ip} / 255.255.255.0")
+        print("  (leave gateway and DNS blank), then open:")
+        print(f"      {url}")
+        print()
+        print("  Press Ctrl+C here to stop the share and restore network/Samba/UFW.")
+        print()
+
+        monitor(iface)
+    except KeyboardInterrupt:
+        if sys.stdout.isatty():
+            print()
+        print("Stopping and restoring settings...")
+    finally:
+        cleanup()
+        print("Settings restored. Bye!")
+
+
+def dry_run(args, folder, user):
+    iface = detect_iface(args.iface)
+    speed = link_speed(iface)
+    print("winsend dry run (no changes made)")
+    print(f"  Folder      : {folder}")
+    print(f"  Share name  : {args.share}")
+    print(f"  Interface   : {iface} ({speed} Mbps)" if speed else f"  Interface   : {iface}")
+    print(f"  Linux IP    : {args.linux_ip}")
+    print(f"  Windows IP  : {args.windows_ip}")
+    print(f"  User        : {user}")
+    print(f"  Writable    : {args.writable}")
+    print("Run without --dry-run to apply.")
+
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="winsend",
+        description="Share a folder with a Windows PC over a direct LAN cable via temporary Samba.",
+        epilog="Example: winsend \"/path/to/folder\"",
+    )
+    p.add_argument("folder", help="folder to share")
+    p.add_argument("--windows-ip", default="10.10.0.2", help="Windows Ethernet IPv4 (default: 10.10.0.2)")
+    p.add_argument("--linux-ip", default="10.10.0.1/24", help="Linux Ethernet IP/prefix (default: 10.10.0.1/24)")
+    p.add_argument("--iface", help="Ethernet interface (auto-detected by default)")
+    p.add_argument("--share", default="share", help="Samba share name (default: share)")
+    p.add_argument("--writable", action="store_true", help="allow Windows to write/delete files (default: read-only)")
+    p.add_argument("--password", help="use a specific Samba password (updates passdb temporarily)")
+    p.add_argument("--reset-password", action="store_true", help="generate and apply a new temporary Samba password")
+    p.add_argument("--dry-run", action="store_true", help="print what would be done, make no changes")
+    return p
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+
+    raw_folder = os.environ.get("WINSEND_FOLDER") or args.folder
+    folder = Path(os.path.abspath(os.path.expanduser(raw_folder)))
+    if not folder.is_dir():
+        eprint(f"Error: folder not found: {folder}")
+        return 1
+    if "\n" in str(folder):
+        eprint("Error: folder path cannot contain a newline")
+        return 1
+
+    user = os.environ.get("WINSEND_USER")
+    if not user:
+        try:
+            user = pwd.getpwuid(os.getuid()).pw_name
+        except KeyError:
+            user = os.environ.get("USER", "")
+
+    if args.share and not re.fullmatch(r"[A-Za-z0-9_.-]+", args.share):
+        eprint("Error: share name can only use letters, digits, dot, underscore, dash")
+        return 1
+    try:
+        ipaddress.ip_interface(args.linux_ip)
+        ipaddress.ip_address(args.windows_ip)
+    except ValueError as exc:
+        eprint(f"Error: invalid IP address: {exc}")
+        return 1
+    if args.password is not None and ("\n" in args.password or args.password == ""):
+        eprint("Error: password cannot be empty or contain a newline")
+        return 1
+    if args.reset_password and args.password is not None:
+        eprint("Error: --password and --reset-password cannot be used together")
+        return 1
+
+    if args.dry_run:
+        try:
+            dry_run(args, folder, user)
+        except RuntimeError as exc:
+            eprint(f"Error: {exc}")
+            return 1
+        return 0
+
+    if os.geteuid() != 0:
+        if not shutil.which("sudo"):
+            eprint("Error: sudo is required to configure Samba/UFW/network")
+            return 1
+        cmd = [
+            "sudo", "env",
+            f"WINSEND_USER={user}",
+            f"WINSEND_FOLDER={folder}",
+            sys.executable,
+            os.path.realpath(__file__),
+            *sys.argv[1:],
+        ]
+        os.execvp("sudo", cmd)
+
+    if not user or user in ("root", "unknown"):
+        user = os.environ.get("SUDO_USER") or os.environ.get("WINSEND_USER") or ""
+    if not user or user == "root":
+        eprint("Error: cannot determine the non-root share user; run winsend as your normal user")
+        return 1
+
+    def sigterm_handler(signum, frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, sigterm_handler)
+
+    try:
+        run_root(args, folder, user)
+    except RuntimeError as exc:
+        eprint(f"Error: {exc}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
